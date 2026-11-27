@@ -1,0 +1,112 @@
+name: Build and Publish Flyx
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the image already exists
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: flyx-docker-build
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/alhadebe/flyx
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get latest upstream release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RELEASE=$(gh api repos/enwove/flyx/releases/latest)
+          TAG=$(jq -er '.tag_name' <<< "$RELEASE")
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unsupported release tag: $TAG"
+            exit 1
+          fi
+          ASSET="flyx-${TAG#v}-linux-x86_64-cuda13.tar.gz"
+          jq -e --arg asset "$ASSET" '(.assets | any(.name == $asset)) and (.assets | any(.name == "SHA256SUMS.txt"))' <<< "$RELEASE" > /dev/null
+          echo "Latest Flyx release: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether image exists
+        id: check
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE" == "true" ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif docker buildx imagetools inspect "$IMAGE_NAME:$TAG" > /dev/null 2>&1; then
+            echo "Version already published: $TAG"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            VERSION_DIGEST=$(docker buildx imagetools inspect "$IMAGE_NAME:$TAG" | awk '/^Digest:/ {print $2; exit}')
+            LATEST_DIGEST=$(docker buildx imagetools inspect "$IMAGE_NAME:latest" 2>/dev/null | awk '/^Digest:/ {print $2; exit}' || true)
+            if [[ "$VERSION_DIGEST" != "$LATEST_DIGEST" ]]; then
+              docker buildx imagetools create --prefer-index=false -t "$IMAGE_NAME:latest" "$IMAGE_NAME:$TAG"
+            fi
+          else
+            echo "New release detected: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Docker image
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          docker build --pull \
+            --platform linux/amd64 \
+            --build-arg FLYX_VERSION="$TAG" \
+            --tag "$IMAGE_NAME:$TAG" \
+            --tag "$IMAGE_NAME:latest" \
+            .
+
+      - name: Smoke test
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker run --rm "$IMAGE_NAME:$TAG" --version | grep -F "${TAG#v}"
+          docker run --rm "$IMAGE_NAME:$TAG" serve --help
+
+      - name: Publish image
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          docker push "$IMAGE_NAME:$TAG"
+          docker push "$IMAGE_NAME:latest"
